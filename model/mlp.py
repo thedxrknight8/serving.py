@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn 
-from weight_loader import Loader
+from model.weight_loader import Loader
 
 class MLP(nn.Module):
     gate: nn.Linear

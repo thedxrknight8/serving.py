@@ -1,11 +1,11 @@
 import torch
 import torch.nn as nn
 
-from mlp import MLP
-from attention import GroupedQueryAttention
-from norms import RMSNorm
-from weight_loader import Loader
-from model_config import ModelConfig
+from model.mlp import MLP
+from model.attention import GroupedQueryAttention
+from model.norms import RMSNorm
+from model.weight_loader import Loader
+from model.model_config import ModelConfig
 
 class Block(nn.Module):
     attention: GroupedQueryAttention
@@ -14,6 +14,7 @@ class Block(nn.Module):
     pre_attention_norm: RMSNorm
 
     def __init__(self, loader: Loader, cfg: ModelConfig, prefix: str):
+        super().__init__()
         self.attention = GroupedQueryAttention(cfg, loader, prefix + ".self_attn")
         self.mlp = MLP(cfg.hidden_size, cfg.intermediate_size)
         self.post_attention_norm = RMSNorm(loader, cfg.rms_norm_eps, prefix + ".post_attention_layer_norm")
@@ -22,7 +23,9 @@ class Block(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.pre_attention_norm(x)
         x = self.attention(x)
+        x = self.post_attention_norm(x)
         x = self.mlp(x)
-        x = self.pre_attention_norm(x)
+        
         return x
+
     

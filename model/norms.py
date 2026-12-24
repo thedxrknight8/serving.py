@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from weight_loader import Loader
+from model.weight_loader import Loader
 
 class RMSNorm(nn.Module):
     weights: torch.Tensor

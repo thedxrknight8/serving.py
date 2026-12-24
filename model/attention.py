@@ -1,8 +1,8 @@
 import torch 
 import torch.nn as nn
-from weight_loader import Loader
-from norms import RMSNorm
-from model_config import ModelConfig
+from model.weight_loader import Loader
+from model.norms import RMSNorm
+from model.model_config import ModelConfig
 
 def precompute_rope(rope_theta: int, seq_length: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
     # compute the angles for each position, pair
