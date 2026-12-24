@@ -16,15 +16,13 @@ class Block(nn.Module):
     def __init__(self, loader: Loader, cfg: ModelConfig, prefix: str):
         super().__init__()
         self.attention = GroupedQueryAttention(cfg, loader, prefix + ".self_attn")
-        self.mlp = MLP(cfg.hidden_size, cfg.intermediate_size)
-        self.post_attention_norm = RMSNorm(loader, cfg.rms_norm_eps, prefix + ".post_attention_layer_norm")
+        self.mlp = MLP(cfg.hidden_size, cfg.intermediate_size, loader, prefix + ".mlp")
+        self.post_attention_norm = RMSNorm(loader, cfg.rms_norm_eps, prefix + ".post_attention_layernorm")
         self.pre_attention_norm = RMSNorm(loader, cfg.rms_norm_eps, prefix + ".input_layernorm")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.pre_attention_norm(x)
-        x = self.attention(x)
-        x = self.post_attention_norm(x)
-        x = self.mlp(x)
+        x = x + self.attention(self.pre_attention_norm(x))
+        x = x + self.mlp(self.post_attention_norm(x))
         
         return x
 

@@ -1,5 +1,15 @@
 import json
-import dataclasses    
+import dataclasses 
+import torch   
+
+DTYPE_MAP = {
+    "float32": torch.float32,
+    "fp32": torch.float32,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+}
 
 @dataclasses.dataclass
 class ModelConfig:
@@ -36,6 +46,6 @@ class ModelConfig:
             rope_theta=model_config_from_path["rope_theta"],
             tie_word_embeddings=model_config_from_path["tie_word_embeddings"],
             vocab_size=model_config_from_path["vocab_size"],
-            dtype=model_config_from_path["torch_dtype"],
+            dtype=DTYPE_MAP[model_config_from_path["torch_dtype"]],
             device=device
         )

@@ -9,22 +9,17 @@ class MLP(nn.Module):
 
     act: nn.SiLU
 
-    hidden_size: int
-    intermediate_size: int
-
     def __init__(self, hidden_size: int, intermediate_size: int, loader: Loader, prefix: str):
         super().__init__()
-        self.hidden_size = hidden_size
-        self.intermediate_size = intermediate_size
         self.act = nn.SiLU()
 
-        self.gate = nn.Linear(hidden_size, intermediate_size)
-        self.up = nn.Linear(hidden_size, intermediate_size)
-        self.down = nn.Linear(intermediate_size, hidden_size)
+        self.gate = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down = nn.Linear(intermediate_size, hidden_size, bias=False)
 
-        gate_proj_weights: torch.Tensor = loader.get_weights(prefix + "gate_proj.weight")
-        up_proj_weights: torch.Tensor = loader.get_weights(prefix + "up_proj.weight")
-        down_proj_weights: torch.Tensor = loader.get_weights(prefix + "down_proj.weight")
+        gate_proj_weights: torch.Tensor = loader.get_weights(prefix + ".gate_proj.weight")
+        up_proj_weights: torch.Tensor = loader.get_weights(prefix + ".up_proj.weight")
+        down_proj_weights: torch.Tensor = loader.get_weights(prefix + ".down_proj.weight")
         
         with torch.no_grad():
             self.gate.weight.copy_(gate_proj_weights)
@@ -39,6 +34,3 @@ class MLP(nn.Module):
         down_x = self.down(hidden_x)
 
         return down_x
-
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        return self.forward(x)

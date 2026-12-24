@@ -11,7 +11,7 @@ def precompute_rope(rope_theta: int, seq_length: int, head_dim: int) -> tuple[to
     num_pairs = head_dim // 2
 
     inv_freqs = 1.0 / (
-        rope_theta ** (torch.arange(num_pairs).float()) / num_pairs
+        rope_theta ** (torch.arange(num_pairs).float() / num_pairs)
     )
 
     positions = torch.arange(seq_length).float()
@@ -19,7 +19,7 @@ def precompute_rope(rope_theta: int, seq_length: int, head_dim: int) -> tuple[to
     angles = torch.outer(positions, inv_freqs)
     angles = torch.cat((angles, angles), dim=-1)
 
-    return angles.cos(), angles.sin()
+    return angles.cos().unsqueeze(-2), angles.sin().unsqueeze(-2)
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
     half = x.shape[-1] // 2
@@ -30,6 +30,8 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 def compute_rope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    cos = cos.to(device=q.device, dtype=q.dtype)
+    sin = sin.to(device=q.device, dtype=q.dtype)
     q_rotated = q * cos + rotate_half(q) * sin
     k_rotated = k * cos + rotate_half(k) * sin
 
@@ -59,14 +61,15 @@ class GroupedQueryAttention(nn.Module):
         self.rope_theta = cfg.rope_theta
         self.hidden_size = cfg.hidden_size
         self.rms_norm_eps = cfg.rms_norm_eps
+        self.dtype = cfg.dtype
 
         self.q_proj = nn.Linear(self.hidden_size, self.hidden_size * 2, bias=False)
         self.k_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
         self.v_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
         self.o_proj = nn.Linear(self.hidden_size * 2, self.hidden_size, bias=False)
 
-        self.q_norm = RMSNorm(loader, self.rms_norm_eps, prefix + ".q_norm.weight")
-        self.k_norm = RMSNorm(loader, self.rms_norm_eps, prefix + ".k_norm.weight")
+        self.q_norm = RMSNorm(loader, self.rms_norm_eps, prefix + ".q_norm")
+        self.k_norm = RMSNorm(loader, self.rms_norm_eps, prefix + ".k_norm")
         
         with torch.no_grad():
             self.q_proj.weight.copy_(loader.get_weights(prefix + ".q_proj.weight"))
@@ -76,9 +79,13 @@ class GroupedQueryAttention(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         batch_size, seq_length, _ = x.shape
-        q: torch.Tensor = self.q_proj(x)
-        k: torch.Tensor = self.k_proj(x)
-        v: torch.Tensor = self.v_proj(x)
+        q = self.q_proj(x)
+        k = self.k_proj(x)
+        v = self.v_proj(x)
+
+        q = q.reshape((batch_size, seq_length, self.num_attention_heads, self.head_dim))
+        k = k.reshape((batch_size, seq_length, self.num_key_value_heads, self.head_dim))
+        v = v.reshape((batch_size, seq_length, self.num_key_value_heads, self.head_dim))
 
         q = self.q_norm(q)
         k = self.k_norm(k)
@@ -86,32 +93,24 @@ class GroupedQueryAttention(nn.Module):
         cos, sin = precompute_rope(self.rope_theta, seq_length, self.head_dim)
         q, k = compute_rope(q, k, cos, sin)
 
-        q = q.reshape((batch_size, seq_length, self.num_attention_heads, self.head_dim))
-        k = k.reshape((batch_size, seq_length, self.num_key_value_heads, self.head_dim))
-        v = v.reshape((batch_size, seq_length, self.num_key_value_heads, self.head_dim))
-
-        q = q.tranpose(1, 2)
-        k = k.tranpose(1, 2)
-        v = v.tranpose(1, 2)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
 
         k = k.repeat_interleave(dim=1, repeats=2)
         v = v.repeat_interleave(dim=1, repeats=2)
 
         scores = q @ k.transpose(-2, -1)
-        scores = scores / (q.shape[-1])
-
+        scores = scores / (q.shape[-1] ** (1/2))
         # apply a mask for causal attention
-        x_tril = torch.tril(torch.ones(size=(self.num_attention_heads, self.head_dim)))
+        x_tril = torch.tril(torch.ones(size=(seq_length, seq_length)))
         scores = scores.masked_fill(x_tril.bool() != 1, float('-inf'))
-        scores = scores.softmax(dim=1)
+        scores = scores.softmax(dim=-1, dtype=torch.float32).to(v.dtype)
 
         out = scores @ v
-        out = out.tranpose(1, 2).reshape(batch_size, seq_length, self.head_dim * self.num_attention_heads)
+        out = out.transpose(1, 2).reshape(batch_size, seq_length, self.head_dim * self.num_attention_heads)
 
         out = self.o_proj(out)
 
         return out
-
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        return self.forward(x)
 
