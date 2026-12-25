@@ -11,7 +11,7 @@ DTYPE_MAP = {
     "bf16": torch.bfloat16,
 }
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class ModelConfig:
     eos_token_id: int 
     num_attention_heads: int

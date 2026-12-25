@@ -30,5 +30,6 @@ model.eval()
 with torch.inference_mode():
     actual = model(encoded)
     expected = ref(encoded).logits
+    print(actual.shape)
     torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
     print("Passed torch.testing for closeness (FP32) for logits.")
