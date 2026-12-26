@@ -23,7 +23,7 @@ class Request:
     started_time: float | None = None
     first_token_time: float | None = None
     finished_time: float | None = None
-    kv_cache: KVCacheManager = dataclasses.field(default_factory=KVCacheManager, repr=False, compare=False)
+    kv_cache: KVCacheManager | None = dataclasses.field(default=None, repr=False, compare=False)
 
     @property
     def seq_length(self) -> int:
@@ -95,7 +95,7 @@ class StaticBatchRunner:
             raise ValueError("only fresh requests can be queued")
         if any(queued is req for queued in (*self.waiting_queue, *self.running_queue)):
             raise ValueError("request is already queued")
-        if req.kv_cache.layers:
+        if req.kv_cache is not None and req.kv_cache.layers:
             raise ValueError("a fresh request must have an empty KV cache")
         self.waiting_queue.append(req)
 
@@ -121,7 +121,7 @@ class StaticBatchRunner:
             if not self.running_queue:
                 continue
 
-            inputs = [r.toks if not r.output_toks else [r.output_toks[-1]]
+            inputs = [r.input_toks if r.kv_cache is None or not r.output_toks else [r.output_toks[-1]]
                       for r in self.running_queue]
             input_lengths = [len(tokens) for tokens in inputs]
             token_ids = pad_sequence(
@@ -151,7 +151,8 @@ class StaticBatchRunner:
                     req.first_token_time = token_time
                 if req.finished:
                     req.finished_time = token_time
-                    req.kv_cache.clear()
+                    if req.kv_cache is not None:
+                        req.kv_cache.clear()
                     completed.append(req)
                 else:
                     remaining.append(req)

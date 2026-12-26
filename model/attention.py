@@ -79,7 +79,7 @@ class GroupedQueryAttention(nn.Module):
             self.v_proj.weight.copy_(loader.get_weights(prefix + ".v_proj.weight"))
             self.o_proj.weight.copy_(loader.get_weights(prefix + ".o_proj.weight"))
 
-    def forward(self, x: torch.Tensor, caches: list[KVCache] | None = None,
+    def forward(self, x: torch.Tensor, caches: list[KVCache | None] | None = None,
                 input_lengths: list[int] | None = None) -> torch.Tensor:
         batch_size, seq_length, _ = x.shape
         q = self.q_proj(x)
@@ -99,7 +99,7 @@ class GroupedQueryAttention(nn.Module):
             raise ValueError("input_lengths must contain a valid length for each batch row")
         if caches is not None and len(caches) != batch_size:
             raise ValueError("one layer cache is required per batch row")
-        past_lengths = [cache.seq_length for cache in caches] if caches is not None else [0] * batch_size
+        past_lengths = [cache.seq_length if cache is not None else 0 for cache in caches] if caches is not None else [0] * batch_size
         positions = (torch.tensor(past_lengths, device=x.device)[:, None]
                      + torch.arange(seq_length, device=x.device)[None, :])
         cos, sin = precompute_rope(self.rope_theta, max(past_lengths) + seq_length, self.head_dim)
@@ -107,11 +107,18 @@ class GroupedQueryAttention(nn.Module):
         q, k = compute_rope(q, k, cos, sin)
 
         if caches is not None:
+            keys, values = [], []
             for row, cache in enumerate(caches):
                 length = input_lengths[row]
-                cache.append(k[row, :length], v[row, :length])
-            k = pad_sequence([cache.k for cache in caches], batch_first=True)
-            v = pad_sequence([cache.v for cache in caches], batch_first=True)
+                if cache is None:
+                    keys.append(k[row, :length])
+                    values.append(v[row, :length])
+                else:
+                    cache.append(k[row, :length], v[row, :length])
+                    keys.append(cache.k)
+                    values.append(cache.v)
+            k = pad_sequence(keys, batch_first=True)
+            v = pad_sequence(values, batch_first=True)
 
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)

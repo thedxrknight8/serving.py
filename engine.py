@@ -5,6 +5,7 @@ from time import perf_counter
 from transformers import AutoTokenizer
 
 from batching import Request, StaticBatchRunner
+from kv_cache_manager import KVCacheManager
 
 
 _ROOT = Path(__file__).resolve().parent
@@ -27,7 +28,8 @@ class Engine:
         )
         self._request_ids = count()
 
-    def add_request(self, prompt: str, max_tokens: int = 128) -> Request:
+    def add_request(self, prompt: str, max_tokens: int = 128,
+                    use_kv_cache: bool = True) -> Request:
         arrived_time = perf_counter()
         if max_tokens < 0:
             raise ValueError("max_tokens must be nonnegative")
@@ -36,7 +38,8 @@ class Engine:
         if self.tokenizer.eos_token_id is not None:
             eos_token_ids.add(self.tokenizer.eos_token_id)
         req = Request(next(self._request_ids), toks, [], max_tokens,
-                      eos_token_ids, arrived_time=arrived_time)
+                      eos_token_ids, arrived_time=arrived_time,
+                      kv_cache=KVCacheManager() if use_kv_cache else None)
         self.runner.add(req)
         return req
 
@@ -44,9 +47,10 @@ class Engine:
         """Drain queued requests and return them in submission order."""
         return sorted(self.runner.run(), key=lambda req: req.request_id)
 
-    def generate(self, prompts: list[str], max_tokens: int = 128) -> list[Request]:
+    def generate(self, prompts: list[str], max_tokens: int = 128,
+                 use_kv_cache: bool = True) -> list[Request]:
         """Queue prompts, drain the runner, and return these requests in input order."""
-        requests = [self.add_request(prompt, max_tokens) for prompt in prompts]
+        requests = [self.add_request(prompt, max_tokens, use_kv_cache) for prompt in prompts]
         self.run()
         return requests
 

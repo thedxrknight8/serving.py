@@ -85,3 +85,28 @@ uses full-sequence attention without retaining state.
 The runner clears each request's cache at completion. This is a simple dynamic
 cache that concatenates tensors as tokens arrive, not a preallocated or paged
 cache. Cached tensors are detached and intended for inference.
+
+### Compare cached and uncached static batching
+
+```sh
+python benchmark.py --num-requests 20 --batch-size 4 --max-tokens 32 --compare-kv-cache
+```
+
+This performs two runs: uncached first, then cached, reusing the same loaded model,
+exact prompt list, prompt order, batch size, and output token limit. Each run gets
+fresh requests and timestamps. Request IDs remain unique across runs; prompt
+indices in `--show-requests` identify the matching inputs. Both runs print their
+own metrics, followed by a generated-token agreement count. Floating-point
+variation can produce different outputs and therefore different EOS stopping
+points, even with identical initial batch membership.
+
+Without flags the benchmark uses caching. `--no-kv-cache` runs only the uncached
+version. These two flags are mutually exclusive. No warmup is performed, so run
+order and first-inference overhead can affect timing.
+
+In Python, use `engine.generate(prompts, use_kv_cache=False)` or
+`engine.add_request(prompt, use_kv_cache=False)` to disable caching. The engine
+still enables caching by default. `Request.kv_cache` itself is optional and defaults
+to `None`: those requests recompute the full sequence each step. Requests with a
+`KVCacheManager` process only new tokens after prefill. Both kinds can coexist in
+a batch.

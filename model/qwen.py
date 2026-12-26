@@ -18,7 +18,7 @@ class Qwen(nn.Module):
         with torch.no_grad():
             self.lm_head.weight.copy_(loader.get_weights("lm_head.weight"))
 
-    def forward(self, x: torch.Tensor, kv_caches: list[KVCacheManager] | None = None,
+    def forward(self, x: torch.Tensor, kv_caches: list[KVCacheManager | None] | None = None,
                 input_lengths: list[int] | None = None) -> torch.Tensor:
         x = self.qwen_model(x, kv_caches, input_lengths)
         x = self.lm_head(x)
