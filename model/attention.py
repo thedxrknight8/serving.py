@@ -3,6 +3,8 @@ import torch.nn as nn
 from model.weight_loader import Loader
 from model.norms import RMSNorm
 from model.model_config import ModelConfig
+from kv_cache_manager import KVCache
+from torch.nn.utils.rnn import pad_sequence
 
 def precompute_rope(rope_theta: int, seq_length: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
     # compute the angles for each position, pair
@@ -77,7 +79,8 @@ class GroupedQueryAttention(nn.Module):
             self.v_proj.weight.copy_(loader.get_weights(prefix + ".v_proj.weight"))
             self.o_proj.weight.copy_(loader.get_weights(prefix + ".o_proj.weight"))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+    def forward(self, x: torch.Tensor, caches: list[KVCache] | None = None,
+                input_lengths: list[int] | None = None) -> torch.Tensor:
         batch_size, seq_length, _ = x.shape
         q = self.q_proj(x)
         k = self.k_proj(x)
@@ -90,21 +93,43 @@ class GroupedQueryAttention(nn.Module):
         q = self.q_norm(q)
         k = self.k_norm(k)
 
-        cos, sin = precompute_rope(self.rope_theta, seq_length, self.head_dim)
+        if input_lengths is None:
+            input_lengths = [seq_length] * batch_size
+        if len(input_lengths) != batch_size or any(n < 1 or n > seq_length for n in input_lengths):
+            raise ValueError("input_lengths must contain a valid length for each batch row")
+        if caches is not None and len(caches) != batch_size:
+            raise ValueError("one layer cache is required per batch row")
+        past_lengths = [cache.seq_length for cache in caches] if caches is not None else [0] * batch_size
+        positions = (torch.tensor(past_lengths, device=x.device)[:, None]
+                     + torch.arange(seq_length, device=x.device)[None, :])
+        cos, sin = precompute_rope(self.rope_theta, max(past_lengths) + seq_length, self.head_dim)
+        cos, sin = cos.to(x.device)[positions], sin.to(x.device)[positions]
         q, k = compute_rope(q, k, cos, sin)
+
+        if caches is not None:
+            for row, cache in enumerate(caches):
+                length = input_lengths[row]
+                cache.append(k[row, :length], v[row, :length])
+            k = pad_sequence([cache.k for cache in caches], batch_first=True)
+            v = pad_sequence([cache.v for cache in caches], batch_first=True)
 
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
-
-        k = k.repeat_interleave(dim=1, repeats=2)
-        v = v.repeat_interleave(dim=1, repeats=2)
+        repeats = self.num_attention_heads // self.num_key_value_heads
+        k = k.repeat_interleave(dim=1, repeats=repeats)
+        v = v.repeat_interleave(dim=1, repeats=repeats)
 
         scores = q @ k.transpose(-2, -1)
-        scores = scores / (q.shape[-1] ** (1/2))
-        # apply a mask for causal attention
-        x_tril = torch.tril(torch.ones(size=(seq_length, seq_length)))
-        scores = scores.masked_fill(x_tril.bool() != 1, float('-inf'))
+        scores = scores / (self.head_dim ** 0.5)
+        key_positions = torch.arange(k.shape[2], device=x.device)
+        total_lengths = torch.tensor(
+            [past + current for past, current in zip(past_lengths, input_lengths)], device=x.device
+        )
+        # Causal positions include the cached prefix; padding is never attended to.
+        allowed = ((key_positions[None, None, :] <= positions[:, :, None])
+                   & (key_positions[None, None, :] < total_lengths[:, None, None]))
+        scores = scores.masked_fill(~allowed[:, None, :, :], float('-inf'))
         scores = scores.softmax(dim=-1, dtype=torch.float32).to(v.dtype)
 
         out = scores @ v

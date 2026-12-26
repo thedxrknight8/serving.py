@@ -1,2 +1,87 @@
 # inference-ladder
 
+## Static batching
+
+Place the Qwen3-0.6B weights at `config/model.safetensors` (the model config is
+included). The engine loads the `Qwen/Qwen3-0.6B` tokenizer via Transformers.
+The Python environment needs `torch`, `transformers`, and `safetensors`.
+
+```python
+from engine import Engine
+
+engine = Engine(max_batch_size=4, device="cpu")  # Also accepts "mps" or "cuda".
+requests = engine.generate(["Hello!", "What is a tokenizer?"], max_tokens=32)
+for request in requests:
+    print(engine.decode(request))
+    print(request.ttft, request.prefill_time, request.tpot, request.latency)
+```
+
+For manual queueing, call `engine.add_request(prompt, max_tokens=32)` and then
+`engine.run()`. Requests are returned in submission order. Generation is greedy,
+uses raw prompts (no chat template), and admits the next batch only after all
+requests in the current batch finish. Finished requests stop consuming model
+work; their slots are not refilled during that batch. Empty token sequences are
+rejected. A zero-token request completes without running the model.
+
+All timestamps use `time.perf_counter()` and all durations are in seconds:
+
+- `arrived_time`: request submission, before tokenization.
+- `started_time`: start of the first model pass, after preparing input tensors.
+- `first_token_time`: first generated token available on the host.
+- `finished_time`: set by the runner when EOS or the output token limit is reached.
+- `ttft`: first token minus arrival; includes tokenization and queueing.
+- `prefill_time`: first token minus start; includes the first forward pass,
+  greedy token selection, and device synchronization.
+- `tpot`: `(finished_time - first_token_time) / (output_token_count - 1)`.
+- `latency`: finish minus arrival.
+- `queue_time`: start minus arrival; includes tokenization and input preparation.
+
+Metrics are `None` until their timestamps exist. TPOT is also `None` for fewer
+than two output tokens. The runner uses a per-request KV cache: prefill processes
+the full prompt, and subsequent steps process only the latest generated token.
+The synchronous engine is intended for use from one thread.
+
+## Random prompt benchmark
+
+Generate simple prompts, submit them all to the engine, drain the static runner,
+and print average and peak TTFT, prefill time, TPOT, queue time, and latency:
+
+```sh
+python benchmark.py --num-requests 20 --batch-size 4 --max-tokens 32 --seed 42
+python benchmark.py --num-requests 5 --max-tokens 8 --show-requests
+```
+
+The report uses milliseconds and includes the request ID for each peak, valid
+sample counts, token totals, elapsed time, and request/output-token throughput.
+Use `--show-requests` to inspect the prompt and output for each ID. Use `--device`
+to choose CPU, MPS, or CUDA.
+
+`PromptDataset(seed=42).generate(20)` in `dataset.py` returns a list of random
+topic/template combinations. Equal seeds on fresh instances produce the same
+prompts; duplicates are allowed. Reusing an instance advances its random stream.
+
+This is a queued burst workload: later batches wait for earlier batches, so their
+TTFT and latency include that wait. Model/tokenizer loading and dataset generation
+are excluded from elapsed time; tokenization and inference are included. There is
+no warmup, so the first batch includes any first-inference overhead. Averages give
+each valid request equal weight; TPOT excludes requests with fewer than two output
+tokens. Peak TPOT is the largest request-average TPOT, not the slowest individual
+token. Peak ties show the first request ID.
+
+## KV cache
+
+Each `Request.kv_cache` is a `KVCacheManager` containing one `KVCache` per model
+layer. Each layer stores two tensors, `k` (after rotary positional encoding) and
+`v`, with shape `(sequence_length, num_key_value_heads, head_dim)`. Queries are
+computed for new tokens and are not cached. Prompt padding is never stored.
+
+Caches are passed into model/attention forward calls so a shared model can serve
+multiple independent requests. An empty cache performs full causal prefill and
+stores K/V; subsequent calls supply only new tokens and attend to the cached
+prefix plus those tokens. Rotary positions and causal/padding masks account for
+each request's own cached length. Calling `model(token_ids)` without caches still
+uses full-sequence attention without retaining state.
+
+The runner clears each request's cache at completion. This is a simple dynamic
+cache that concatenates tensors as tokens arrive, not a preallocated or paged
+cache. Cached tensors are detached and intended for inference.
