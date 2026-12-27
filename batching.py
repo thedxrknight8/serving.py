@@ -1,4 +1,5 @@
 import dataclasses
+from abc import ABC, abstractmethod
 from collections import deque
 from time import perf_counter
 
@@ -70,7 +71,9 @@ class Request:
         return self.finished_time - self.arrived_time
 
 
-class StaticBatchRunner:
+class Runner(ABC):
+    """Shared model loading, request validation, execution, and timing lifecycle."""
+
     def __init__(self, max_batch_size: int, cfg_path: str, loader_path: str,
                  device: str = "cpu", pad_token_id: int = 0):
         if max_batch_size < 1:
@@ -105,56 +108,113 @@ class StaticBatchRunner:
         elif self.device.type == "mps":
             torch.mps.synchronize()
 
+    @abstractmethod
+    def _prepare_inputs(self, inputs: list[list[int]]) -> torch.Tensor:
+        """Build the model input tensor for the active requests."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def run(self) -> list[Request]:
+        """Drain queued requests using the subclass's scheduling policy."""
+        raise NotImplementedError
+
+    def _finish_request(self, req: Request, finished_time: float) -> None:
+        req.finished_time = finished_time
+        if req.kv_cache is not None:
+            req.kv_cache.clear()
+
     @torch.inference_mode()
+    def _step(self, requests: list[Request]) -> None:
+        """Generate one token per supplied request, updating timing and caches."""
+        inputs = [r.input_toks if r.kv_cache is None or not r.output_toks else [r.output_toks[-1]]
+                  for r in requests]
+        input_lengths = [len(tokens) for tokens in inputs]
+        token_ids = self._prepare_inputs(inputs)
+        self._synchronize()
+        started = perf_counter()
+        for req in requests:
+            if req.started_time is None:
+                req.started_time = started
+        logits = self.model(token_ids, [r.kv_cache for r in requests], input_lengths)
+        lengths = torch.tensor(input_lengths, dtype=torch.long, device=self.device)
+        last_token_logits = logits[
+            torch.arange(logits.shape[0], device=self.device), lengths - 1, :
+        ]
+        next_tokens = last_token_logits.argmax(dim=-1).tolist()
+        self._synchronize()
+        token_time = perf_counter()
+        for tok, req in zip(next_tokens, requests):
+            req.output_toks.append(tok)
+            if req.first_token_time is None:
+                req.first_token_time = token_time
+            if req.finished:
+                self._finish_request(req, token_time)
+
+
+class StaticBatchRunner(Runner):
+    """Run fixed batches, padding input rows to a common length."""
+
     def run(self) -> list[Request]:
         completed = []
         while self.waiting_queue or self.running_queue:
-            # Admit a new batch only once every request in the old one is done.
+            # Admit a batch only after every request in the previous one finishes.
             if not self.running_queue:
                 while self.waiting_queue and len(self.running_queue) < self.max_batch_size:
                     req = self.waiting_queue.popleft()
-                    if req.finished:  # A zero-token request needs no forward pass.
-                        req.finished_time = perf_counter()
+                    if req.finished:
+                        self._finish_request(req, perf_counter())
                         completed.append(req)
                     else:
                         self.running_queue.append(req)
             if not self.running_queue:
                 continue
 
-            inputs = [r.input_toks if r.kv_cache is None or not r.output_toks else [r.output_toks[-1]]
-                      for r in self.running_queue]
-            input_lengths = [len(tokens) for tokens in inputs]
-            token_ids = pad_sequence(
-                [torch.tensor(tokens, dtype=torch.long, device=self.device)
-                 for tokens in inputs],
-                batch_first=True, padding_value=self.pad_token_id,
-            )
-            self._synchronize()
-            started = perf_counter()
-            for req in self.running_queue:
-                if req.started_time is None:
-                    req.started_time = started
-            logits = self.model(token_ids, [r.kv_cache for r in self.running_queue], input_lengths)
-            lengths = torch.tensor(input_lengths,
-                                   dtype=torch.long, device=self.device)
-            last_token_logits = logits[
-                torch.arange(logits.shape[0], device=self.device), lengths - 1, :
-            ]
-            next_tokens = last_token_logits.argmax(dim=-1).tolist()
-            self._synchronize()
-            token_time = perf_counter()
-
+            self._step(list(self.running_queue))
             remaining = deque()
-            for tok, req in zip(next_tokens, self.running_queue):
-                req.output_toks.append(tok)
-                if req.first_token_time is None:
-                    req.first_token_time = token_time
+            for req in self.running_queue:
                 if req.finished:
-                    req.finished_time = token_time
-                    if req.kv_cache is not None:
-                        req.kv_cache.clear()
                     completed.append(req)
                 else:
                     remaining.append(req)
             self.running_queue = remaining
         return completed
+
+    def _prepare_inputs(self, inputs: list[list[int]]) -> torch.Tensor:
+        return pad_sequence(
+            [torch.tensor(tokens, dtype=torch.long, device=self.device) for tokens in inputs],
+            batch_first=True, padding_value=self.pad_token_id,
+        )
+
+
+class SequentialRunner(Runner):
+    """Finish one request before admitting the next, without input padding.
+
+    Shares validation, token execution, synchronization, and timing helpers.
+    max_batch_size is accepted for interface compatibility; concurrency is always 1.
+    """
+
+    def __init__(self, max_batch_size: int, cfg_path: str, loader_path: str,
+                 device: str = "cpu", pad_token_id: int = 0):
+        if max_batch_size < 1:
+            raise ValueError("max_batch_size must be positive")
+        super().__init__(1, cfg_path, loader_path, device, pad_token_id)
+
+    def run(self) -> list[Request]:
+        completed = []
+        while self.waiting_queue or self.running_queue:
+            if not self.running_queue:
+                self.running_queue.append(self.waiting_queue.popleft())
+            req = self.running_queue[0]
+
+            # Finish this entire request before taking another from the queue.
+            while not req.finished:
+                self._step([req])
+            if req.finished_time is None:  # Zero-token request.
+                self._finish_request(req, perf_counter())
+            completed.append(req)
+            self.running_queue.popleft()
+        return completed
+
+    def _prepare_inputs(self, inputs: list[list[int]]) -> torch.Tensor:
+        # A single unpadded row, containing the full sequence or latest cached token.
+        return torch.tensor(inputs, dtype=torch.long, device=self.device)

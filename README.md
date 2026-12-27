@@ -110,3 +110,50 @@ still enables caching by default. `Request.kv_cache` itself is optional and defa
 to `None`: those requests recompute the full sequence each step. Requests with a
 `KVCacheManager` process only new tokens after prefill. Both kinds can coexist in
 a batch.
+
+### Sequential runner comparison
+
+`Runner` in `batching.py` is the shared abstract base for `SequentialRunner`
+and `StaticBatchRunner`. It provides model loading, request validation, `add()`, token execution,
+synchronization, and timing. Each subclass implements its own `run()` scheduling
+loop and input preparation; the base `run()` is abstract.
+`SequentialRunner` uses the same `Request` interface as `StaticBatchRunner`. It completes
+one request before starting the next and constructs a single input row directly,
+without padding. Cached and uncached generation are both supported.
+
+```sh
+# Static batching versus sequential, with KV caching enabled:
+python benchmark.py --num-requests 20 --batch-size 4 --compare-runners
+
+# All four combinations of runner and cache mode:
+python benchmark.py --num-requests 20 --batch-size 4 --compare-runners --compare-kv-cache
+
+# Sequential only:
+python benchmark.py --num-requests 20 --sequential
+```
+
+To sweep static batch sizes on the same generated prompts, list the slot counts:
+
+```sh
+python benchmark.py --num-requests 32 --max-tokens 32 --test-batch-sizes 1 2 4 8
+python benchmark.py --num-requests 32 --test-batch-sizes 1,2,4,8 --compare-runners --compare-kv-cache
+```
+
+The benchmark prints metrics for every run and a comparison table with elapsed
+time, output-token throughput, and elapsed-time speedup. With `--compare-runners`,
+the sequential run is the speedup reference; otherwise the first listed batch
+size is the reference. Cache modes are compared against the same cache setting.
+The model is reused across static sizes; each run gets new requests, timestamps,
+and caches. Different batch sizes can change output tokens slightly due to
+floating-point effects, so check the output agreement lines when interpreting
+throughput and speedup. `--test-batch-sizes` and `--slots` are alternatives.
+
+Use `Engine(runner_type="sequential")` in Python. `--batch-size`/`--slots` controls
+only static batching; sequential concurrency is always one. All comparison runs
+use the same prompt list/order and output limit, with fresh requests and caches.
+Each runner loads its model outside the timed region. The benchmark reports
+TTFT, prefill, TPOT, queue time, latency, and throughput separately for each run,
+and compares output tokens against the first run. Requests are all queued before
+execution, so later sequential requests include earlier requests' runtime in
+their queue time and TTFT. Request IDs restart when a new engine is constructed.
+No warmup is performed; run order and first-inference overhead can affect timing.

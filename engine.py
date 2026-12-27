@@ -4,7 +4,7 @@ from time import perf_counter
 
 from transformers import AutoTokenizer
 
-from batching import Request, StaticBatchRunner
+from batching import Request, Runner, SequentialRunner, StaticBatchRunner
 from kv_cache_manager import KVCacheManager
 
 
@@ -12,17 +12,21 @@ _ROOT = Path(__file__).resolve().parent
 
 
 class Engine:
-    """Synchronous greedy generation using static batches."""
+    """Synchronous greedy generation using static or sequential scheduling."""
 
     def __init__(self, max_batch_size: int = 4,
                  cfg_path: str = str(_ROOT / "config/config.json"),
                  loader_path: str = str(_ROOT / "config/model.safetensors"),
-                 model_name: str = "Qwen/Qwen3-0.6B", device: str = "cpu"):
+                 model_name: str = "Qwen/Qwen3-0.6B", device: str = "cpu",
+                 runner_type: str = "static"):
+        if runner_type not in ("static", "sequential"):
+            raise ValueError("runner_type must be static or sequential")
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         pad_token_id = self.tokenizer.pad_token_id
         if pad_token_id is None:
             pad_token_id = self.tokenizer.eos_token_id
-        self.runner = StaticBatchRunner(
+        runner_class = StaticBatchRunner if runner_type == "static" else SequentialRunner
+        self.runner: Runner = runner_class(
             max_batch_size, cfg_path, loader_path, device=device,
             pad_token_id=pad_token_id if pad_token_id is not None else 0,
         )
