@@ -1,4 +1,4 @@
-# inference-ladder
+# serving.py
 
 ## Static batching
 
