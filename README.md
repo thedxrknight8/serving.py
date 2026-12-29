@@ -82,9 +82,15 @@ prefix plus those tokens. Rotary positions and causal/padding masks account for
 each request's own cached length. Calling `model(token_ids)` without caches still
 uses full-sequence attention without retaining state.
 
-The runner clears each request's cache at completion. This is a simple dynamic
-cache that concatenates tensors as tokens arrive, not a preallocated or paged
-cache. Cached tensors are detached and intended for inference.
+The runner reserves each request's maximum prompt-plus-decode length. Each layer
+allocates its K/V tensors on the first forward pass, when the device and head
+shape are known, then writes new tokens into the next free positions. Only the
+populated prefix is exposed to attention; unused capacity is never attended to.
+The runner releases the request's cache at completion. Standalone cache managers
+without a request limit grow their buffers geometrically when needed. Cached
+tensors are detached from autograd and intended for inference. Reserving the
+maximum length avoids repeated concatenation but can use more memory when
+requests finish early.
 
 ### Compare cached and uncached static batching
 

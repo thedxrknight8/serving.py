@@ -100,6 +100,9 @@ class Runner(ABC):
             raise ValueError("request is already queued")
         if req.kv_cache is not None and req.kv_cache.layers:
             raise ValueError("a fresh request must have an empty KV cache")
+        if req.kv_cache is not None and req.kv_cache.max_length is None:
+            # The last generated token is never fed back after the request ends.
+            req.kv_cache.max_length = len(req.toks) + max(req.max_tokens - 1, 0)
         self.waiting_queue.append(req)
 
     def _synchronize(self) -> None:
