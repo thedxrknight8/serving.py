@@ -24,7 +24,11 @@ class Request:
     started_time: float | None = None
     first_token_time: float | None = None
     finished_time: float | None = None
+    # One timestamp per output token, for inter-token latency.
+    token_times: list[float] = dataclasses.field(default_factory=list, init=False, repr=False)
     kv_cache: KVCacheManager | None = dataclasses.field(default=None, repr=False, compare=False)
+
+    prefill_cursor: int = dataclasses.field(default=0, init=False)
 
     @property
     def seq_length(self) -> int:
@@ -57,6 +61,19 @@ class Request:
         if self.finished_time is None or self.first_token_time is None or len(self.output_toks) < 2:
             return None
         return (self.finished_time - self.first_token_time) / (len(self.output_toks) - 1)
+
+    @property
+    def itls(self) -> list[float]:
+        """Gaps between consecutive output tokens; empty for fewer than two tokens."""
+        return [b - a for a, b in zip(self.token_times, self.token_times[1:])]
+
+    @property
+    def tokens_per_second(self) -> float | None:
+        """Output tokens per second from prefill start to completion, excluding queueing."""
+        if self.started_time is None or self.finished_time is None:
+            return None
+        elapsed = self.finished_time - self.started_time
+        return len(self.output_toks) / elapsed if elapsed > 0 else None
 
     @property
     def queue_time(self) -> float | None:
@@ -94,7 +111,7 @@ class Runner(ABC):
             raise ValueError("requests must contain at least one input token")
         if req.max_tokens < 0:
             raise ValueError("max_tokens must be nonnegative")
-        if req.output_toks or req.started_time is not None or req.finished_time is not None:
+        if req.output_toks or req.prefill_cursor or req.started_time is not None or req.finished_time is not None:
             raise ValueError("only fresh requests can be queued")
         if any(queued is req for queued in (*self.waiting_queue, *self.running_queue)):
             raise ValueError("request is already queued")
@@ -138,16 +155,15 @@ class Runner(ABC):
         for req in requests:
             if req.started_time is None:
                 req.started_time = started
-        logits = self.model(token_ids, [r.kv_cache for r in requests], input_lengths)
-        lengths = torch.tensor(input_lengths, dtype=torch.long, device=self.device)
-        last_token_logits = logits[
-            torch.arange(logits.shape[0], device=self.device), lengths - 1, :
-        ]
+        last_token_logits = self.model(
+            token_ids, [r.kv_cache for r in requests], input_lengths, last_token_only=True,
+        )
         next_tokens = last_token_logits.argmax(dim=-1).tolist()
         self._synchronize()
         token_time = perf_counter()
         for tok, req in zip(next_tokens, requests):
             req.output_toks.append(tok)
+            req.token_times.append(token_time)
             if req.first_token_time is None:
                 req.first_token_time = token_time
             if req.finished:
@@ -183,11 +199,47 @@ class StaticBatchRunner(Runner):
         return completed
 
     def _prepare_inputs(self, inputs: list[list[int]]) -> torch.Tensor:
+        # Decode batches have one token per row: create one tensor instead of
+        # allocating a tensor per request and then copying them into padding.
+        if all(len(tokens) == len(inputs[0]) for tokens in inputs):
+            return torch.tensor(inputs, dtype=torch.long, device=self.device)
         return pad_sequence(
             [torch.tensor(tokens, dtype=torch.long, device=self.device) for tokens in inputs],
             batch_first=True, padding_value=self.pad_token_id,
         )
 
+
+class ContinuousBatchRunner(StaticBatchRunner):
+    """Refill free slots every iteration: prefill newcomers, then decode the rest.
+
+    Each group is a separate dense forward. Newcomers get their first token from
+    prefill and join the decode batch on the next iteration.
+    """
+
+    def run(self) -> list[Request]:
+        completed = []
+        while self.waiting_queue or self.running_queue:
+            decoding = list(self.running_queue)
+            prefilling = []
+            while self.waiting_queue and len(self.running_queue) < self.max_batch_size:
+                req = self.waiting_queue.popleft()
+                if req.finished:
+                    self._finish_request(req, perf_counter())
+                    completed.append(req)
+                    continue
+                if req.kv_cache is None:
+                    req.kv_cache = KVCacheManager(
+                        max_length=len(req.toks) + req.max_tokens - 1,
+                    )
+                self.running_queue.append(req)
+                prefilling.append(req)
+
+            for batch in (prefilling, decoding):
+                if batch:
+                    self._step(batch)
+                    completed.extend(req for req in batch if req.finished)
+            self.running_queue = deque(req for req in self.running_queue if not req.finished)
+        return completed
 
 class SequentialRunner(Runner):
     """Finish one request before admitting the next, without input padding.

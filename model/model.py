@@ -29,13 +29,25 @@ class Qwen3Model(nn.Module):
             self.embd_tok.weight.copy_(loader.get_weights(prefix + ".embed_tokens.weight"))
 
     def forward(self, x: torch.Tensor, kv_caches: list[KVCacheManager | None] | None = None,
-                input_lengths: list[int] | None = None) -> torch.Tensor:
+                input_lengths: list[int] | None = None,
+                query_offsets: list[int] | None = None) -> torch.Tensor:
+        if query_offsets is not None:
+            if (x.ndim != 1 or len(query_offsets) < 2 or query_offsets[0] != 0
+                    or query_offsets[-1] != x.numel()
+                    or any(a >= b for a, b in zip(query_offsets, query_offsets[1:]))):
+                raise ValueError("packed inputs need strictly increasing offsets spanning the token vector")
+            if input_lengths is not None:
+                raise ValueError("use query_offsets instead of input_lengths for packed inputs")
+            if kv_caches is not None and len(kv_caches) != len(query_offsets) - 1:
+                raise ValueError("one KV cache manager is required per packed request")
+        elif x.ndim != 2:
+            raise ValueError("flat token inputs require query_offsets")
         x = self.embd_tok(x)
         for layer_id, block in enumerate(self.layers):
             caches = [manager.get(layer_id) if manager is not None else None for manager in kv_caches] if kv_caches is not None else None
-            x = block(x, caches, input_lengths)
-        
+            x = block(x, caches, input_lengths, query_offsets)
+
         return self.norm_final(x)
 
 
-        
+

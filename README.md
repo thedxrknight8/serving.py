@@ -23,6 +23,12 @@ requests in the current batch finish. Finished requests stop consuming model
 work; their slots are not refilled during that batch. Empty token sequences are
 rejected. A zero-token request completes without running the model.
 
+Omitting `max_tokens` in `engine.add_request()` or `engine.generate()` samples an
+independent output limit from 1 through 32 for each request. Set
+`random_max_tokens=64` to sample from 1 through 63 (the upper bound is exclusive),
+or `max_tokens=32` for a fixed limit. The two options are mutually exclusive;
+random bounds must be at least 2. EOS can still end generation before the limit.
+
 All timestamps use `time.perf_counter()` and all durations are in seconds:
 
 - `arrived_time`: request submission, before tokenization.
@@ -33,23 +39,71 @@ All timestamps use `time.perf_counter()` and all durations are in seconds:
 - `prefill_time`: first token minus start; includes the first forward pass,
   greedy token selection, and device synchronization.
 - `tpot`: `(finished_time - first_token_time) / (output_token_count - 1)`.
+- `itls`: gaps between consecutive output tokens. The benchmark pools them across
+  requests, so its peak ITL is the longest stall between any request's tokens.
 - `latency`: finish minus arrival.
 - `queue_time`: start minus arrival; includes tokenization and input preparation.
+- `tokens_per_second`: output token count divided by finish minus start; includes
+  prefill and time spent serving other requests while active, but excludes queueing.
+  `--show-requests` prints each request's rate. The benchmark's throughput line is
+  instead total output tokens divided by total elapsed time.
+  Rates are `None` for unstarted/unfinished requests or nonpositive elapsed time.
 
 Metrics are `None` until their timestamps exist. TPOT is also `None` for fewer
 than two output tokens. The runner uses a per-request KV cache: prefill processes
-the full prompt, and subsequent steps process only the latest generated token.
+the prompt, and subsequent decode steps
+process only the latest generated token.
 The synchronous engine is intended for use from one thread.
+
+## Continuous batching
+
+`ContinuousBatchRunner` keeps up to `--slots` (`max_batch_size` in Python) requests
+active and refills free slots from the queue every iteration. Each iteration runs
+up to two dense forward passes: one prefills all newcomers, filling their KV caches
+and producing their first tokens, then one decodes the requests that were already
+active. Existing decodes wait while newcomers prefill. EOS and token limits release
+caches and free slots for the next iteration.
+
+```python
+from batching import ContinuousBatchRunner, Request
+
+runner = ContinuousBatchRunner(
+    max_batch_size=4,
+    cfg_path="config/config.json",
+    loader_path="config/model.safetensors",
+)
+runner.add(Request(0, [9707], [], 32, runner.eos_token_ids))
+completed = runner.run()
+```
+
+This runner creates a request-owned KV cache on admission when one was not
+provided; caching is always enabled. Storage is allocated per layer during
+prefill, using the request's prompt length plus `max_tokens - 1` as capacity.
+Prompts and cached K/V are padded to the longest in each batch, with per-request
+positions and masks. There is no shared persistent batch cache or explicit memory pool.
+`run()` is synchronous and returns all completed requests after draining the
+queues, in completion order; it does not stream results or support concurrent
+queue mutation. Use `Engine(runner_type="continuous")` or the benchmark flag:
+
+```sh
+python benchmark.py --continuous --slots 4 --num-requests 20
+```
 
 ## Random prompt benchmark
 
 Generate simple prompts, submit them all to the engine, drain the static runner,
-and print average and peak TTFT, prefill time, TPOT, queue time, and latency:
+and print average and peak TTFT, prefill time, TPOT, ITL, queue time, and latency:
 
 ```sh
 python benchmark.py --num-requests 20 --batch-size 4 --max-tokens 32 --seed 42
 python benchmark.py --num-requests 5 --max-tokens 8 --show-requests
+python benchmark.py --compare-runners --random-max-tokens 64
 ```
+
+Without either token-limit flag, the benchmark samples limits from 1 through 32.
+`--random-max-tokens X` uses limits strictly less than X; `--max-tokens N` keeps
+every limit fixed at N. Limits are seeded by `--seed`
+and reused across runners, batch sizes, and cache modes for fair comparisons.
 
 The report uses milliseconds and includes the request ID for each peak, valid
 sample counts, token totals, elapsed time, and request/output-token throughput.
@@ -62,11 +116,18 @@ prompts; duplicates are allowed. Reusing an instance advances its random stream.
 
 This is a queued burst workload: later batches wait for earlier batches, so their
 TTFT and latency include that wait. Model/tokenizer loading and dataset generation
-are excluded from elapsed time; tokenization and inference are included. There is
-no warmup, so the first batch includes any first-inference overhead. Averages give
-each valid request equal weight; TPOT excludes requests with fewer than two output
-tokens. Peak TPOT is the largest request-average TPOT, not the slowest individual
+are excluded from elapsed time; tokenization and inference are included. Each run
+is preceded by an untimed one-request warmup; it uses a request ID. Averages give
+each valid request equal weight, except ITL, which weights each gap equally; TPOT excludes requests with fewer than two output
+tokens. Peak TPOT is the largest request-average TPOT; peak ITL shows the slowest individual
 token. Peak ties show the first request ID.
+
+## Generation optimizations
+
+Generation projects only the last valid hidden state per request to vocabulary
+logits; full-sequence model logits remain available through the default model
+API. Equal-length input batches also use a single tensor allocation. Both
+optimizations apply to static and continuous runners for a fair comparison.
 
 ## KV cache
 
@@ -107,8 +168,8 @@ variation can produce different outputs and therefore different EOS stopping
 points, even with identical initial batch membership.
 
 Without flags the benchmark uses caching. `--no-kv-cache` runs only the uncached
-version. These two flags are mutually exclusive. No warmup is performed, so run
-order and first-inference overhead can affect timing.
+version. These two flags are mutually exclusive. Each run gets a one-request warmup, but
+run order can still affect timing.
 
 In Python, use `engine.generate(prompts, use_kv_cache=False)` or
 `engine.add_request(prompt, use_kv_cache=False)` to disable caching. The engine
@@ -117,7 +178,7 @@ to `None`: those requests recompute the full sequence each step. Requests with a
 `KVCacheManager` process only new tokens after prefill. Both kinds can coexist in
 a batch.
 
-### Sequential runner comparison
+### Runner comparison
 
 `Runner` in `batching.py` is the shared abstract base for `SequentialRunner`
 and `StaticBatchRunner`. It provides model loading, request validation, `add()`, token execution,
@@ -128,17 +189,21 @@ one request before starting the next and constructs a single input row directly,
 without padding. Cached and uncached generation are both supported.
 
 ```sh
-# Static batching versus sequential, with KV caching enabled:
+# Static, naive (sequential), and continuous, with KV caching enabled:
 python benchmark.py --num-requests 20 --batch-size 4 --compare-runners
 
-# All four combinations of runner and cache mode:
+# Static/sequential with and without caching, plus continuous with caching:
 python benchmark.py --num-requests 20 --batch-size 4 --compare-runners --compare-kv-cache
 
-# Sequential only:
-python benchmark.py --num-requests 20 --sequential
+# Naive/sequential only (--sequential is also supported):
+python benchmark.py --num-requests 20 --naive
+
+# Static only (also the default when no runner flag is provided):
+python benchmark.py --num-requests 20 --static
 ```
 
-To sweep static batch sizes on the same generated prompts, list the slot counts:
+To sweep batch sizes on the same generated prompts, list the slot counts. With
+`--compare-runners`, both static and continuous use every size; sequential runs once:
 
 ```sh
 python benchmark.py --num-requests 32 --max-tokens 32 --test-batch-sizes 1 2 4 8
@@ -149,17 +214,23 @@ The benchmark prints metrics for every run and a comparison table with elapsed
 time, output-token throughput, and elapsed-time speedup. With `--compare-runners`,
 the sequential run is the speedup reference; otherwise the first listed batch
 size is the reference. Cache modes are compared against the same cache setting.
-The model is reused across static sizes; each run gets new requests, timestamps,
+The model is reused across sizes for each runner; each run gets new requests, timestamps,
 and caches. Different batch sizes can change output tokens slightly due to
 floating-point effects, so check the output agreement lines when interpreting
 throughput and speedup. `--test-batch-sizes` and `--slots` are alternatives.
 
-Use `Engine(runner_type="sequential")` in Python. `--batch-size`/`--slots` controls
-only static batching; sequential concurrency is always one. All comparison runs
+Use `Engine(runner_type="static")`, `Engine(runner_type="naive")` (also
+`"sequential"`), or `Engine(runner_type="continuous")` in Python.
+`--batch-size`/`--slots` controls static batch size and the active-request
+limit for continuous batching; sequential
+concurrency is always one. Continuous requires caching: `--no-kv-cache` is
+rejected with `--continuous` or `--compare-runners`. Combining `--compare-runners`
+and `--compare-kv-cache` runs five configurations per single batch size, skipping
+the unsupported uncached continuous mode. All comparison runs
 use the same prompt list/order and output limit, with fresh requests and caches.
 Each runner loads its model outside the timed region. The benchmark reports
-TTFT, prefill, TPOT, queue time, latency, and throughput separately for each run,
+TTFT, prefill, TPOT, ITL, queue time, latency, and throughput separately for each run,
 and compares output tokens against the first run. Requests are all queued before
 execution, so later sequential requests include earlier requests' runtime in
 their queue time and TTFT. Request IDs restart when a new engine is constructed.
-No warmup is performed; run order and first-inference overhead can affect timing.
+Each run gets a one-request warmup, but run order can still affect timing.

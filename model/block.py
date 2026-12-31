@@ -22,10 +22,11 @@ class Block(nn.Module):
         self.pre_attention_norm = RMSNorm(loader, cfg.rms_norm_eps, prefix + ".input_layernorm")
 
     def forward(self, x: torch.Tensor, caches: list[KVCache | None] | None = None,
-                input_lengths: list[int] | None = None) -> torch.Tensor:
-        x = x + self.attention(self.pre_attention_norm(x), caches, input_lengths)
+                input_lengths: list[int] | None = None,
+                query_offsets: list[int] | None = None) -> torch.Tensor:
+        x = x + self.attention(self.pre_attention_norm(x), caches, input_lengths, query_offsets)
         x = x + self.mlp(self.post_attention_norm(x))
-        
+
         return x
 
-    
+

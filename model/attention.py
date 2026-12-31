@@ -80,7 +80,10 @@ class GroupedQueryAttention(nn.Module):
             self.o_proj.weight.copy_(loader.get_weights(prefix + ".o_proj.weight"))
 
     def forward(self, x: torch.Tensor, caches: list[KVCache | None] | None = None,
-                input_lengths: list[int] | None = None) -> torch.Tensor:
+                input_lengths: list[int] | None = None,
+                query_offsets: list[int] | None = None) -> torch.Tensor:
+        if query_offsets is not None:
+            return self._forward_packed(x, caches, query_offsets)
         batch_size, seq_length, _ = x.shape
         q = self.q_proj(x)
         k = self.k_proj(x)
@@ -145,4 +148,47 @@ class GroupedQueryAttention(nn.Module):
         out = self.o_proj(out)
 
         return out
+
+    def _forward_packed(self, x: torch.Tensor, caches: list[KVCache | None] | None,
+                        offsets: list[int]) -> torch.Tensor:
+        """Project all tokens together; attend within unpadded request slices.
+
+        This portable implementation uses per-request attention operations, not
+        a fused variable-length kernel. It never pads or joins request caches.
+        """
+        lengths = [end - start for start, end in zip(offsets, offsets[1:])]
+        if caches is None:
+            caches = [None] * len(lengths)
+        past_lengths = [cache.seq_length if cache is not None else 0 for cache in caches]
+        position_list = [pos for past, length in zip(past_lengths, lengths)
+                         for pos in range(past, past + length)]
+        positions = torch.tensor(position_list, dtype=torch.long, device=x.device)
+        q = self.q_norm(self.q_proj(x).reshape(-1, self.num_attention_heads, self.head_dim))
+        k = self.k_norm(self.k_proj(x).reshape(-1, self.num_key_value_heads, self.head_dim))
+        v = self.v_proj(x).reshape(-1, self.num_key_value_heads, self.head_dim)
+        cos, sin = precompute_rope(self.rope_theta, max(position_list) + 1, self.head_dim)
+        q, k = compute_rope(q, k, cos.to(x.device)[positions], sin.to(x.device)[positions])
+
+        outputs = []
+        repeats = self.num_attention_heads // self.num_key_value_heads
+        for row, (start, end) in enumerate(zip(offsets, offsets[1:])):
+            cache = caches[row]
+            if cache is None:
+                keys, values = k[start:end], v[start:end]
+            else:
+                cache.append(k[start:end], v[start:end])
+                keys, values = cache.k, cache.v
+            queries = q[start:end].transpose(0, 1)
+            keys = keys.transpose(0, 1).repeat_interleave(repeats, dim=0)
+            values = values.transpose(0, 1).repeat_interleave(repeats, dim=0)
+            scores = (queries @ keys.transpose(-2, -1)) / (self.head_dim ** 0.5)
+            # A continuation chunk can see its entire cached prefix, plus only
+            # earlier/current positions inside the new chunk.
+            allowed = (torch.arange(keys.shape[1], device=x.device)[None, :]
+                       <= positions[start:end, None])
+            scores = scores.masked_fill(~allowed[None, :, :], float('-inf'))
+            probs = scores.softmax(dim=-1, dtype=torch.float32).to(values.dtype)
+            outputs.append((probs @ values).transpose(0, 1))
+        out = torch.cat(outputs, dim=0).reshape(x.shape[0], self.num_attention_heads * self.head_dim)
+        return self.o_proj(out)
 
