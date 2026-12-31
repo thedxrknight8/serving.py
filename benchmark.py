@@ -6,7 +6,7 @@ from statistics import mean
 from time import perf_counter
 
 from batching import Request
-from dataset import PromptDataset
+from dataset import PromptDataset, random_token_prompts
 from engine import Engine, resolve_max_tokens
 
 WARMUP_TOKENS = 4
@@ -51,6 +51,10 @@ def main() -> None:
                              help='Fixed output limit for every request (default: random 1..32)')
     token_flags.add_argument('--random-max-tokens', type=int,
                              help='Exclusive upper bound for random per-request output limits (minimum: 2)')
+    parser.add_argument('--input-len', type=int,
+                        help='Use random-token prompts of this mean length instead of text prompts')
+    parser.add_argument('--range-ratio', type=float, default=0.0,
+                        help='Vary --input-len uniformly by this fraction, 0 to <1 (default: 0)')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', default='cpu', help='cpu, mps, or cuda')
     parser.add_argument('--show-requests', action='store_true',
@@ -74,6 +78,12 @@ def main() -> None:
         parser.error('num-requests must be positive; max-tokens must be nonnegative')
     if args.random_max_tokens is not None and args.random_max_tokens < 2:
         parser.error('--random-max-tokens must be at least 2 (exclusive upper bound)')
+    if args.input_len is not None and args.input_len < 1:
+        parser.error('--input-len must be positive')
+    if not 0 <= args.range_ratio < 1:
+        parser.error('--range-ratio must be at least 0 and less than 1')
+    if args.range_ratio and args.input_len is None:
+        parser.error('--range-ratio requires --input-len')
     if args.sequential and args.test_batch_sizes:
         parser.error('--test-batch-sizes requires static or continuous batching; use --compare-runners to include sequential')
     if args.no_kv_cache and (args.continuous or args.compare_runners):
@@ -94,12 +104,17 @@ def main() -> None:
     if any(size < 1 for size in batch_sizes):
         parser.error('--slots/--batch-size must be positive')
 
-    prompts = PromptDataset(seed=args.seed).generate(args.num_requests)
+    if args.input_len is not None:
+        prompts = random_token_prompts(args.num_requests, args.input_len, args.range_ratio, args.seed)
+    else:
+        prompts = PromptDataset(seed=args.seed).generate(args.num_requests)
     rng = random.Random(args.seed)
     token_limits = [resolve_max_tokens(args.max_tokens, args.random_max_tokens, rng)
                     for _ in prompts]
     print(f"Batch sizes: {batch_sizes} | "
           f"seed: {args.seed} | device: {args.device}")
+    if args.input_len is not None:
+        print(f"Random-token prompts: {args.input_len} tokens +/-{args.range_ratio:.0%}")
     if args.max_tokens is None:
         print("Random max_tokens generated for each request")
     else:

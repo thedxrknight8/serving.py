@@ -30,3 +30,17 @@ class PromptDataset:
             self.random.choice(self.TEMPLATES).format(topic=self.random.choice(self.TOPICS))
             for _ in range(num_requests)
         ]
+
+
+# Qwen3 token IDs from here up are special tokens.
+NUM_REGULAR_TOKENS = 151643
+
+
+def random_token_prompts(num_requests: int, input_len: int, range_ratio: float,
+                         seed: int) -> list[list[int]]:
+    """Random token IDs with lengths uniform in input_len * [1 - r, 1 + r]."""
+    rng = random.Random(seed)
+    shortest = max(1, int(input_len * (1 - range_ratio)))
+    longest = int(input_len * (1 + range_ratio))
+    return [[rng.randrange(NUM_REGULAR_TOKENS) for _ in range(rng.randint(shortest, longest))]
+            for _ in range(num_requests)]

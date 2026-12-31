@@ -58,14 +58,14 @@ class Engine:
         )
         self._request_ids = count()
 
-    def add_request(self, prompt: str, max_tokens: int | None = None,
+    def add_request(self, prompt: str | list[int], max_tokens: int | None = None,
                     use_kv_cache: bool = True, *,
                     random_max_tokens: int | None = None) -> Request:
         arrived_time = perf_counter()
         max_tokens = resolve_max_tokens(max_tokens, random_max_tokens)
         if isinstance(self.runner, ContinuousBatchRunner) and not use_kv_cache:
             raise ValueError("continuous batching requires KV caching")
-        toks = self.tokenizer.encode(prompt)
+        toks = self.tokenizer.encode(prompt) if isinstance(prompt, str) else list(prompt)
         eos_token_ids = set(self.runner.eos_token_ids)
         if self.tokenizer.eos_token_id is not None:
             eos_token_ids.add(self.tokenizer.eos_token_id)
@@ -79,7 +79,7 @@ class Engine:
         """Drain queued requests and return them in submission order."""
         return sorted(self.runner.run(), key=lambda req: req.request_id)
 
-    def generate(self, prompts: list[str], max_tokens: int | None = None,
+    def generate(self, prompts: list[str] | list[list[int]], max_tokens: int | None = None,
                  use_kv_cache: bool = True, *,
                  random_max_tokens: int | None = None) -> list[Request]:
         """Queue prompts, drain the runner, and return these requests in input order."""

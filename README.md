@@ -105,6 +105,15 @@ Without either token-limit flag, the benchmark samples limits from 1 through 32.
 every limit fixed at N. Limits are seeded by `--seed`
 and reused across runners, batch sizes, and cache modes for fair comparisons.
 
+Text prompts are only about 9 tokens long. To test longer prompts, use
+`--input-len N` for random-token prompts averaging N tokens, and `--range-ratio R`
+to vary their lengths uniformly by ±R (0 to <1):
+
+```sh
+python benchmark.py --continuous --slots 8 --num-requests 100 \
+  --input-len 512 --range-ratio 0.8 --random-max-tokens 256
+```
+
 The report uses milliseconds and includes the request ID for each peak, valid
 sample counts, token totals, elapsed time, and request/output-token throughput.
 Use `--show-requests` to inspect the prompt and output for each ID. Use `--device`
