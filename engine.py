@@ -6,7 +6,6 @@ from time import perf_counter
 from transformers import AutoTokenizer
 
 from batching import ContinuousBatchRunner, Request, Runner, SequentialRunner, StaticBatchRunner
-from kv_cache_manager import KVCacheManager
 
 
 _ROOT = Path(__file__).resolve().parent
@@ -71,7 +70,7 @@ class Engine:
             eos_token_ids.add(self.tokenizer.eos_token_id)
         req = Request(next(self._request_ids), toks, [], max_tokens,
                       eos_token_ids, arrived_time=arrived_time,
-                      kv_cache=KVCacheManager() if use_kv_cache else None)
+                      use_kv_cache=use_kv_cache)
         self.runner.add(req)
         return req
 

@@ -1,78 +1,54 @@
-"""Request-owned, layer-specific caches of rotated keys and values."""
-
-from dataclasses import dataclass, field
+"""One preallocated key/value cache shared by every slot in a runner."""
 
 import torch
 
 
-@dataclass
-class KVCache:
-    # Storage is (capacity, num_key_value_heads, head_dim); k/v expose only
-    # the populated prefix, so unused positions never enter attention.
-    max_length: int | None = None
-    _k_storage: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _v_storage: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _seq_length: int = field(default=0, init=False)
+class SharedKVCache:
+    """Per-layer K/V tensors of shape (slots, num_key_value_heads, max_length, head_dim).
 
-    @property
-    def k(self) -> torch.Tensor | None:
-        return None if self._k_storage is None else self._k_storage[:self._seq_length]
+    Each active request owns one row. Runners keep active rows contiguous, so a
+    batch reads its cached K/V as a slice, without padding or joining requests.
+    """
 
-    @property
-    def v(self) -> torch.Tensor | None:
-        return None if self._v_storage is None else self._v_storage[:self._seq_length]
+    def __init__(self, num_layers: int, num_slots: int, num_heads: int, max_length: int,
+                 head_dim: int, device: torch.device, dtype: torch.dtype):
+        self.num_slots = num_slots
+        self.max_length = max_length
+        shape = (num_slots, num_heads, max_length, head_dim)
+        # Zeros, not empty: masked positions must still hold finite values.
+        self.k = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(num_layers)]
+        self.v = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(num_layers)]
+        self.lengths = [0] * num_slots
 
-    @property
-    def seq_length(self) -> int:
-        return self._seq_length
+    def update(self, layer_id: int, rows: slice, k: torch.Tensor, v: torch.Tensor,
+               positions: torch.Tensor, key_length: int, prefill: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write new (batch, sequence, heads, head_dim) K/V; return views up to key_length.
 
-    def append(self, k: torch.Tensor, v: torch.Tensor) -> None:
-        if k.shape != v.shape or k.ndim != 3 or k.shape[0] == 0:
-            raise ValueError("keys and values must have matching nonempty (sequence, heads, dim) shapes")
-        required = self._seq_length + k.shape[0]
-        if self.max_length is not None and required > self.max_length:
-            raise ValueError("KV cache capacity exceeded")
-
-        if self._k_storage is None:
-            # The request capacity is known before prefill. The first append
-            # tells us the K/V device, dtype, and head dimensions.
-            capacity = self.max_length if self.max_length is not None else max(required, 16)
-            shape = (capacity, *k.shape[1:])
-            self._k_storage = torch.empty(shape, device=k.device, dtype=k.dtype)
-            self._v_storage = torch.empty(shape, device=v.device, dtype=v.dtype)
+        Padded inputs also write past a row's length. Those entries are masked,
+        then overwritten by the row's next tokens.
+        """
+        cached_k, cached_v = self.k[layer_id][rows], self.v[layer_id][rows]
+        if prefill:
+            cached_k[:, :, :k.shape[1]] = k.transpose(1, 2)
+            cached_v[:, :, :v.shape[1]] = v.transpose(1, 2)
         else:
-            if (k.shape[1:] != self._k_storage.shape[1:] or v.shape[1:] != self._v_storage.shape[1:]
-                    or k.device != self._k_storage.device or v.device != self._v_storage.device
-                    or k.dtype != self._k_storage.dtype or v.dtype != self._v_storage.dtype):
-                raise ValueError("new keys and values must match the existing cache")
-            if required > self._k_storage.shape[0]:
-                # Standalone caches without a known request limit grow rarely;
-                # runner-owned caches have a fixed maximum and never reach here.
-                capacity = max(required, 2 * self._k_storage.shape[0])
-                new_k = torch.empty((capacity, *k.shape[1:]), device=k.device, dtype=k.dtype)
-                new_v = torch.empty((capacity, *v.shape[1:]), device=v.device, dtype=v.dtype)
-                with torch.no_grad():
-                    new_k[:self._seq_length].copy_(self._k_storage[:self._seq_length])
-                    new_v[:self._seq_length].copy_(self._v_storage[:self._seq_length])
-                self._k_storage, self._v_storage = new_k, new_v
+            batch = torch.arange(k.shape[0], device=k.device)[:, None]
+            cached_k[batch, :, positions] = k
+            cached_v[batch, :, positions] = v
+        return cached_k[:, :, :key_length], cached_v[:, :, :key_length]
 
-        with torch.no_grad():
-            self._k_storage[self._seq_length:required].copy_(k)
-            self._v_storage[self._seq_length:required].copy_(v)
-        self._seq_length = required
+    def move(self, sources: list[int], destinations: list[int]) -> None:
+        """Copy cached rows into free rows. The two lists must not overlap."""
+        if not sources:
+            return
+        length = max(self.lengths[row] for row in sources)
+        src = torch.tensor(sources, device=self.k[0].device)
+        dst = torch.tensor(destinations, device=self.k[0].device)
+        for cached in (*self.k, *self.v):
+            cached[dst, :, :length] = cached[src, :, :length]
+        for source, destination in zip(sources, destinations):
+            self.lengths[destination] = self.lengths[source]
 
-
-@dataclass
-class KVCacheManager:
-    # Every attention layer needs its own K/V pair. The runner sets max_length
-    # from the request's prompt length and output limit before generation.
-    max_length: int | None = None
-    layers: dict[int, KVCache] = field(default_factory=dict)
-
-    def get(self, layer_id: int) -> KVCache:
-        if layer_id not in self.layers:
-            self.layers[layer_id] = KVCache(max_length=self.max_length)
-        return self.layers[layer_id]
-
-    def clear(self) -> None:
-        self.layers.clear()
+    def release(self, first_row: int) -> None:
+        """Mark first_row and every row after it as empty."""
+        self.lengths[first_row:] = [0] * (self.num_slots - first_row)

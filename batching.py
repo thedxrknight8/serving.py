@@ -7,7 +7,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from model.qwen import Qwen
-from kv_cache_manager import KVCacheManager
+from kv_cache_manager import SharedKVCache
 from model.weight_loader import Loader
 from model.model_config import ModelConfig
 
@@ -26,9 +26,7 @@ class Request:
     finished_time: float | None = None
     # One timestamp per output token, for inter-token latency.
     token_times: list[float] = dataclasses.field(default_factory=list, init=False, repr=False)
-    kv_cache: KVCacheManager | None = dataclasses.field(default=None, repr=False, compare=False)
-
-    prefill_cursor: int = dataclasses.field(default=0, init=False)
+    use_kv_cache: bool = False
 
     @property
     def seq_length(self) -> int:
@@ -101,7 +99,9 @@ class Runner(ABC):
         # Construct consistently on CPU, then move all parameters and buffers.
         cfg = ModelConfig.load_config_from_path(cfg_path)
         loader = Loader(loader_path, device="cpu")
-        self.model = Qwen(loader, cfg).to(device=self.device, dtype=torch.float32).eval()
+        self.model = Qwen(loader, cfg).to(device=self.device, dtype=cfg.dtype).eval()
+        self.cfg = cfg
+        self.kv_cache: SharedKVCache | None = None
         self.eos_token_ids = {cfg.eos_token_id}
         self.waiting_queue: deque[Request] = deque()
         self.running_queue: deque[Request] = deque()
@@ -111,15 +111,10 @@ class Runner(ABC):
             raise ValueError("requests must contain at least one input token")
         if req.max_tokens < 0:
             raise ValueError("max_tokens must be nonnegative")
-        if req.output_toks or req.prefill_cursor or req.started_time is not None or req.finished_time is not None:
+        if req.output_toks or req.started_time is not None or req.finished_time is not None:
             raise ValueError("only fresh requests can be queued")
         if any(queued is req for queued in (*self.waiting_queue, *self.running_queue)):
             raise ValueError("request is already queued")
-        if req.kv_cache is not None and req.kv_cache.layers:
-            raise ValueError("a fresh request must have an empty KV cache")
-        if req.kv_cache is not None and req.kv_cache.max_length is None:
-            # The last generated token is never fed back after the request ends.
-            req.kv_cache.max_length = len(req.toks) + max(req.max_tokens - 1, 0)
         self.waiting_queue.append(req)
 
     def _synchronize(self) -> None:
@@ -140,13 +135,49 @@ class Runner(ABC):
 
     def _finish_request(self, req: Request, finished_time: float) -> None:
         req.finished_time = finished_time
-        if req.kv_cache is not None:
-            req.kv_cache.clear()
+
+    def _reserve_cache(self) -> None:
+        """Allocate the shared cache for the queued requests, or reuse it if it fits."""
+        cached = [req for req in self.waiting_queue if req.use_kv_cache]
+        if not cached:
+            return
+        slots = min(self.max_batch_size, len(cached))
+        # The last generated token is never fed back after the request ends.
+        max_length = max(len(req.toks) + max(req.max_tokens - 1, 0) for req in cached)
+        if (self.kv_cache is None or self.kv_cache.num_slots < slots
+                or self.kv_cache.max_length < max_length):
+            self.kv_cache = None  # Free the old tensors before allocating.
+            weight = self.model.lm_head.weight
+            self.kv_cache = SharedKVCache(
+                self.cfg.num_hidden_layers, slots, self.cfg.num_key_value_heads, max_length,
+                self.cfg.head_dim, weight.device, weight.dtype,
+            )
+        self.kv_cache.release(0)
+
+    def _evict(self, requests: list[Request]) -> list[Request]:
+        """Drop finished requests, moving the last rows into the gaps they leave.
+
+        requests[i] must own cache row i. The returned list keeps that property.
+        """
+        remaining = sum(not req.finished for req in requests)
+        gaps = [row for row in range(remaining) if requests[row].finished]
+        movers = [row for row in range(remaining, len(requests)) if not requests[row].finished]
+        requests = list(requests)
+        for gap, mover in zip(gaps, movers):
+            requests[gap] = requests[mover]
+        self.kv_cache.move(movers, gaps)
+        self.kv_cache.release(remaining)
+        return requests[:remaining]
 
     @torch.inference_mode()
-    def _step(self, requests: list[Request]) -> None:
-        """Generate one token per supplied request, updating timing and caches."""
-        inputs = [r.input_toks if r.kv_cache is None or not r.output_toks else [r.output_toks[-1]]
+    def _step(self, requests: list[Request], first_row: int = 0) -> None:
+        """Generate one token per supplied request, updating timing and caches.
+
+        Requests must all use caching or all skip it. Cached requests own
+        consecutive cache rows starting at first_row.
+        """
+        use_kv_cache = requests[0].use_kv_cache
+        inputs = [r.input_toks if not use_kv_cache or not r.output_toks else [r.output_toks[-1]]
                   for r in requests]
         input_lengths = [len(tokens) for tokens in inputs]
         token_ids = self._prepare_inputs(inputs)
@@ -156,7 +187,8 @@ class Runner(ABC):
             if req.started_time is None:
                 req.started_time = started
         last_token_logits = self.model(
-            token_ids, [r.kv_cache for r in requests], input_lengths, last_token_only=True,
+            token_ids, self.kv_cache if use_kv_cache else None, first_row, input_lengths,
+            last_token_only=True,
         )
         next_tokens = last_token_logits.argmax(dim=-1).tolist()
         self._synchronize()
@@ -174,6 +206,7 @@ class StaticBatchRunner(Runner):
     """Run fixed batches, padding input rows to a common length."""
 
     def run(self) -> list[Request]:
+        self._reserve_cache()
         completed = []
         while self.waiting_queue or self.running_queue:
             # Admit a batch only after every request in the previous one finishes.
@@ -188,14 +221,15 @@ class StaticBatchRunner(Runner):
             if not self.running_queue:
                 continue
 
-            self._step(list(self.running_queue))
-            remaining = deque()
-            for req in self.running_queue:
-                if req.finished:
-                    completed.append(req)
-                else:
-                    remaining.append(req)
-            self.running_queue = remaining
+            cached = [req for req in self.running_queue if req.use_kv_cache]
+            uncached = [req for req in self.running_queue if not req.use_kv_cache]
+            for batch in (cached, uncached):
+                if batch:
+                    self._step(batch)
+                    completed.extend(req for req in batch if req.finished)
+            if cached:
+                cached = self._evict(cached)
+            self.running_queue = deque(cached + [req for req in uncached if not req.finished])
         return completed
 
     def _prepare_inputs(self, inputs: list[list[int]]) -> torch.Tensor:
@@ -216,7 +250,12 @@ class ContinuousBatchRunner(StaticBatchRunner):
     prefill and join the decode batch on the next iteration.
     """
 
+    def add(self, req: Request) -> None:
+        super().add(req)
+        req.use_kv_cache = True
+
     def run(self) -> list[Request]:
+        self._reserve_cache()
         completed = []
         while self.waiting_queue or self.running_queue:
             decoding = list(self.running_queue)
@@ -227,19 +266,18 @@ class ContinuousBatchRunner(StaticBatchRunner):
                     self._finish_request(req, perf_counter())
                     completed.append(req)
                     continue
-                if req.kv_cache is None:
-                    req.kv_cache = KVCacheManager(
-                        max_length=len(req.toks) + req.max_tokens - 1,
-                    )
                 self.running_queue.append(req)
                 prefilling.append(req)
 
-            for batch in (prefilling, decoding):
+            # Active requests own rows 0..n-1; newcomers take the rows after them.
+            for batch, first_row in ((prefilling, len(decoding)), (decoding, 0)):
                 if batch:
-                    self._step(batch)
+                    self._step(batch, first_row)
                     completed.extend(req for req in batch if req.finished)
-            self.running_queue = deque(req for req in self.running_queue if not req.finished)
+            if self.running_queue:
+                self.running_queue = deque(self._evict(list(self.running_queue)))
         return completed
+
 
 class SequentialRunner(Runner):
     """Finish one request before admitting the next, without input padding.
@@ -255,6 +293,7 @@ class SequentialRunner(Runner):
         super().__init__(1, cfg_path, loader_path, device, pad_token_id)
 
     def run(self) -> list[Request]:
+        self._reserve_cache()
         completed = []
         while self.waiting_queue or self.running_queue:
             if not self.running_queue:
@@ -268,6 +307,8 @@ class SequentialRunner(Runner):
                 self._finish_request(req, perf_counter())
             completed.append(req)
             self.running_queue.popleft()
+            if req.use_kv_cache:
+                self.kv_cache.release(0)
         return completed
 
     def _prepare_inputs(self, inputs: list[list[int]]) -> torch.Tensor:

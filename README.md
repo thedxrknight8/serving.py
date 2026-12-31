@@ -50,7 +50,7 @@ All timestamps use `time.perf_counter()` and all durations are in seconds:
   Rates are `None` for unstarted/unfinished requests or nonpositive elapsed time.
 
 Metrics are `None` until their timestamps exist. TPOT is also `None` for fewer
-than two output tokens. The runner uses a per-request KV cache: prefill processes
+than two output tokens. The runner uses a shared KV cache: prefill processes
 the prompt, and subsequent decode steps
 process only the latest generated token.
 The synchronous engine is intended for use from one thread.
@@ -76,11 +76,8 @@ runner.add(Request(0, [9707], [], 32, runner.eos_token_ids))
 completed = runner.run()
 ```
 
-This runner creates a request-owned KV cache on admission when one was not
-provided; caching is always enabled. Storage is allocated per layer during
-prefill, using the request's prompt length plus `max_tokens - 1` as capacity.
-Prompts and cached K/V are padded to the longest in each batch, with per-request
-positions and masks. There is no shared persistent batch cache or explicit memory pool.
+Caching is always enabled for this runner. Newcomers take the cache rows after the
+active requests; see [KV cache](#kv-cache) for how rows are reused.
 `run()` is synchronous and returns all completed requests after draining the
 queues, in completion order; it does not stream results or support concurrent
 queue mutation. Use `Engine(runner_type="continuous")` or the benchmark flag:
@@ -138,29 +135,30 @@ logits; full-sequence model logits remain available through the default model
 API. Equal-length input batches also use a single tensor allocation. Both
 optimizations apply to static and continuous runners for a fair comparison.
 
+The model runs in the precision set by `torch_dtype` in `config/config.json`
+(bfloat16). Rotary position tables are computed once when the model loads;
+positions and masks are computed once per forward and shared by all layers.
+Attention uses PyTorch's `scaled_dot_product_attention`. Query heads that share a
+K/V head are passed as extra queries, so K/V are never copied to match them.
+
 ## KV cache
 
-Each `Request.kv_cache` is a `KVCacheManager` containing one `KVCache` per model
-layer. Each layer stores two tensors, `k` (after rotary positional encoding) and
-`v`, with shape `(sequence_length, num_key_value_heads, head_dim)`. Queries are
-computed for new tokens and are not cached. Prompt padding is never stored.
+Each runner owns one `SharedKVCache`. For every layer it holds a `k` tensor (after
+rotary positional encoding) and a `v` tensor with shape
+`(slots, num_key_value_heads, max_length, head_dim)`. Each active request owns one
+row and tracks its own length.
 
-Caches are passed into model/attention forward calls so a shared model can serve
-multiple independent requests. An empty cache performs full causal prefill and
-stores K/V; subsequent calls supply only new tokens and attend to the cached
-prefix plus those tokens. Rotary positions and causal/padding masks account for
-each request's own cached length. Calling `model(token_ids)` without caches still
-uses full-sequence attention without retaining state.
+`run()` allocates the cache for the queued requests: up to `max_batch_size` rows,
+each long enough for the largest prompt plus `max_tokens - 1`. It is reused by later
+runs that fit and stays allocated between runs. New tokens are written in place,
+and attention reads a slice of the same tensors, so batches are never padded or
+joined from separate caches. Every row reserves the longest length, so memory use
+is highest when one request is much longer than the rest.
 
-The runner reserves each request's maximum prompt-plus-decode length. Each layer
-allocates its K/V tensors on the first forward pass, when the device and head
-shape are known, then writes new tokens into the next free positions. Only the
-populated prefix is exposed to attention; unused capacity is never attended to.
-The runner releases the request's cache at completion. Standalone cache managers
-without a request limit grow their buffers geometrically when needed. Cached
-tensors are detached from autograd and intended for inference. Reserving the
-maximum length avoids repeated concatenation but can use more memory when
-requests finish early.
+Active requests always occupy the first rows. When a request finishes, the last
+active row is copied into its place, and new requests overwrite the freed rows.
+Masks hide stale and padded entries. Calling `model(token_ids)` without a cache
+still uses full-sequence attention without retaining state.
 
 ### Compare cached and uncached static batching
 
@@ -182,10 +180,9 @@ run order can still affect timing.
 
 In Python, use `engine.generate(prompts, use_kv_cache=False)` or
 `engine.add_request(prompt, use_kv_cache=False)` to disable caching. The engine
-still enables caching by default. `Request.kv_cache` itself is optional and defaults
-to `None`: those requests recompute the full sequence each step. Requests with a
-`KVCacheManager` process only new tokens after prefill. Both kinds can coexist in
-a batch.
+still enables caching by default. `Request.use_kv_cache` defaults to `False`: those
+requests recompute the full sequence each step. Static batches can contain both
+kinds, which run as separate forward passes.
 
 ### Runner comparison
 
