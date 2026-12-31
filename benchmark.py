@@ -64,16 +64,19 @@ def main() -> None:
                              help='Run the same prompts without and with KV caching')
     cache_flags.add_argument('--no-kv-cache', action='store_true',
                              help='Run once with KV caching disabled')
-    runner_flags = parser.add_mutually_exclusive_group()
+    runner_flags = parser.add_argument_group('runner selection')
     runner_flags.add_argument('--static', action='store_true',
-                              help='Run only static batching (default)')
+                              help='Run static batching (default); combine with --continuous to run both')
     runner_flags.add_argument('--compare-runners', action='store_true',
                               help='Compare static, naive (sequential), and continuous on identical prompts')
     runner_flags.add_argument('--sequential', '--naive', action='store_true',
                               help='Run only the sequential runner (one request at a time)')
     runner_flags.add_argument('--continuous', action='store_true',
-                              help='Run only continuous batching (requires KV caching)')
+                              help='Run continuous batching (requires KV caching); combine with --static to run both')
     args = parser.parse_args()
+    if ((args.compare_runners and (args.static or args.sequential or args.continuous))
+            or (args.sequential and (args.static or args.continuous))):
+        parser.error('runner flags are mutually exclusive except --static with --continuous')
     if args.num_requests < 1 or (args.max_tokens is not None and args.max_tokens < 0):
         parser.error('num-requests must be positive; max-tokens must be nonnegative')
     if args.random_max_tokens is not None and args.random_max_tokens < 2:
@@ -120,9 +123,10 @@ def main() -> None:
     else:
         print(f"max_tokens per request: {args.max_tokens}")
     modes = [False, True] if args.compare_kv_cache else [not args.no_kv_cache]
-    runners = ['static', 'sequential', 'continuous'] if args.compare_runners else [
-        'continuous' if args.continuous else 'sequential' if args.sequential else 'static'
-    ]
+    runners = ['static', 'sequential', 'continuous'] if args.compare_runners else (
+        [name for name, selected in (('static', args.static), ('sequential', args.sequential),
+                                    ('continuous', args.continuous)) if selected] or ['static']
+    )
     if args.compare_runners and args.compare_kv_cache:
         print('Continuous batching runs with KV caching only; static and sequential run both modes.')
     baseline = None
